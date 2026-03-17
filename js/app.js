@@ -32,9 +32,7 @@
 
 
 
-  // SYNC: Every 200ms, snap currentPlayTime to Player.currentTime * syncRatio.
-  // Between syncs: += dt for smooth motion. Dead simple.
-  let syncRatio = 1.0;
+  // SYNC: Integrated into MV.syncEngine.
   let audioCtx = null;
   let globalNotes = [];
   let lastTrackLog = 0;
@@ -47,6 +45,7 @@
     if (!audioCtx) try { audioCtx = MIDI.WebAudio.getContext(); } catch(e) {}
     return audioCtx;
   }
+  MV.getAudioContext = getAudioContext;
 
   function buildGlobalNoteList() {
     globalNotes = [];
@@ -56,7 +55,15 @@
       }
     }
     globalNotes.sort(function(a, b) { return a.time - b.time; });
-    console.log('[sync] Global note list: ' + globalNotes.length + ' notes');
+    // Robust first note: Find the first note with velocity > 0 (skip control notes)
+    MV._firstNoteTime = 0;
+    for (var i = 0; i < globalNotes.length; i++) {
+        if (globalNotes[i].velocity > 0) {
+            MV._firstNoteTime = globalNotes[i].time;
+            break;
+        }
+    }
+    console.log('[sync] Global note list: ' + globalNotes.length + ' notes. First sounding: ' + MV._firstNoteTime.toFixed(3));
     if (globalNotes.length > 0) {
       console.log('[sync] First 10 globalNote times: ' + globalNotes.slice(0,10).map(function(n){return n.time.toFixed(3)}).join(', '));
       console.log('[sync] Last 5 globalNote times: ' + globalNotes.slice(-5).map(function(n){return n.time.toFixed(3)}).join(', '));
@@ -67,33 +74,20 @@
 
   // Called every 200ms — correct drift once Player is pushing real values
   function syncTick() {
-    if (!isPlaying) return;
-    var pNow = MV._playerNow || 0;
-    if (MV._playerCaughtUp && pNow > 0) {
-      var playT = (pNow * syncRatio) + (MV._catchUpOffset || 0);
-      console.log('[tick] playT=' + currentPlayTime.toFixed(2) + ' target=' + playT.toFixed(2) + ' pNow=' + pNow.toFixed(2) + ' offset=' + (MV._catchUpOffset||0).toFixed(3));
-    } else {
-      console.log('[tick] playT=' + currentPlayTime.toFixed(2) + ' pNow=' + pNow.toFixed(2) + ' caught=false');
-    }
+    // Correct drift once Player is pushing real values.
+    // Logs removed to save FPS budget.
   }
 
   function animate() {
     animFrame = requestAnimationFrame(animate);
+    if (MV.AudioVisualizer) MV.AudioVisualizer.update();
+    currentPlayTime = MV.syncEngine.getCurrentTime();
+    const $time = document.getElementById('timeDisplay');
+    if ($time) $time.textContent = currentPlayTime.toFixed(1) + 's';
 
-    if (isPlaying && MV._playerStartWall) {
-      if (MV._playerCaughtUp) {
-        var pNow = MV._playerNow || 0;
-        currentPlayTime = pNow * syncRatio + (MV._catchUpOffset || 0) + (window.MV_LOOKAHEAD || 0);
-      } else {
-        var wallElapsed = (performance.now() - MV._playerStartWall) / 1000;
-        currentPlayTime = (MV._playerStartParserTime || 0) + wallElapsed + (window.MV_LOOKAHEAD || 0);
-      }
-      if (currentPlayTime < 0) currentPlayTime = 0;
-
-      if (totalDuration > 0 && currentPlayTime > totalDuration + 2) {
-        stopPlayback();
-        return;
-      }
+    if (isPlaying && totalDuration > 0 && currentPlayTime > totalDuration + 2) {
+      stopPlayback();
+      return;
     }
     MV.updateScene(currentPlayTime, totalDuration, isPlaying);
   }
@@ -144,6 +138,7 @@
       console.log('[app] Final instrument list for initAudio:', toLoad.join(', '));
       $info.textContent = 'Buffering: ' + toLoad.join(', ');
       await MV.initAudio(toLoad);
+      currentPlayTime = 0;
 
       // Two-phase: loadFile + discover missing instruments from Player data
       await MV.loadAudioFile(base64Data);
@@ -163,11 +158,13 @@
 
       if (MV._playerEndTime > 0 && totalDuration > 0) {
         syncRatio = totalDuration / MV._playerEndTime;
-        console.log('[sync] ratio=' + syncRatio.toFixed(6) + ' (parser=' + totalDuration.toFixed(2) + ' player=' + MV._playerEndTime.toFixed(2) + ')');
+        console.log('[sync] PARITY CHECK: parser=' + totalDuration.toFixed(3) + 's, player=' + MV._playerEndTime.toFixed(3) + 's');
+        console.log('[sync] ratio=' + syncRatio.toFixed(6));
       } else {
         syncRatio = 1.0;
       }
-      MV._syncRatio = syncRatio;  // expose for audio.js listener
+      MV._syncRatio = syncRatio; 
+      MV.syncEngine.syncRatio = syncRatio;
       buildGlobalNoteList();
 
       // Dynamic canvas sizing — 16384px max (supported by most modern GPUs)
@@ -201,28 +198,33 @@
   function startPlayback() {
     isPlaying = true;
     MV._captureScheduled = true;
-    $playBtn.classList.add('active');
-    $playBtn.innerHTML = '\u23F8 Pause';
-    if (currentPlayTime === 0) {
-      MV.resetCamera();
+    // Jump to First Note Logic: Skip initial silence
+    if (currentPlayTime < 0.1 && MV._firstNoteTime > 1.0) {
+        console.log('[app] Skipping initial silence. Jumping to: ' + (MV._firstNoteTime - 1.0).toFixed(2));
+        currentPlayTime = Math.max(0, MV._firstNoteTime - 1.0);
     }
 
-    MV.startAudio(syncRatio !== 0 ? currentPlayTime / syncRatio : currentPlayTime);
-    
-    // The Player processes initial setup events instantly on resume.
-    // Audio starts at the first actual note, not at time 0.
-    // Set BOTH the visual start AND the wall-clock anchor to match.
-    if (currentPlayTime === 0 && globalNotes.length > 0) {
-      var firstNoteTime = globalNotes[0].time;
-      currentPlayTime = firstNoteTime;
-      MV._playerStartParserTime = firstNoteTime;
-      console.log('[start] Jumping visual to first note at ' + firstNoteTime.toFixed(3) + 's');
+    // Resume logic: If we have a currentPlayTime > 0, we are resuming, not starting fresh.
+    const isResume = (currentPlayTime > 0.05);
+    window.MV.syncEngine.start(currentPlayTime, isResume);
+
+    if (!isResume) {
+        // Reduced Preroll to 100ms for audio priming
+        if (MV._startTimeout) clearTimeout(MV._startTimeout);
+        MV._startTimeout = setTimeout(() => {
+            if (!isPlaying) return;
+            MV.startAudio(currentPlayTime);
+        }, 100);
+    } else {
+        // Resume instantly
+        MV.startAudio(currentPlayTime);
     }
-    console.log('[start] isPlaying=' + isPlaying + ' _playerStartWall=' + MV._playerStartWall + ' _playerStartParserTime=' + MV._playerStartParserTime + ' currentPlayTime=' + currentPlayTime);
+
+    console.log('[start] ' + (isResume ? 'Resume' : 'Preroll') + ' Phase: currentPlayTime=' + currentPlayTime.toFixed(3));
 
     // Sync to Player-pushed clock every 200ms
     if (syncInterval) clearInterval(syncInterval);
-    syncInterval = setInterval(syncTick, 1000);
+    syncInterval = setInterval(syncTick, 200);
 
     lastFrameTime = performance.now();
   }
@@ -231,6 +233,8 @@
     isPlaying = false;
     MV._captureScheduled = false;
     MV._pausedPlayTime = currentPlayTime;
+    MV.syncEngine.pause();
+    if (MV._startTimeout) { clearTimeout(MV._startTimeout); MV._startTimeout = null; }
     if (syncInterval) { clearInterval(syncInterval); syncInterval = null; }
     $playBtn.classList.remove('active');
     $playBtn.innerHTML = '\u25B6 Play';
@@ -244,6 +248,9 @@
     MV._playerStartWall = 0;
     currentPlayTime = 0;
     MV._pausedPlayTime = 0;
+    MV._jumpedToFirstNote = false;
+    MV.syncEngine.stop();
+    if (MV._startTimeout) { clearTimeout(MV._startTimeout); MV._startTimeout = null; }
     if (syncInterval) { clearInterval(syncInterval); syncInterval = null; }
     $playBtn.innerHTML = '\u25B6 Play';
     MV.stopAudio();
@@ -282,6 +289,7 @@
       return t;
     });
     totalDuration = duration;
+    buildGlobalNoteList();
     
     $info.textContent = 'Epic Cinematic Test Mode';
     const testW = Math.max(4096, totalDuration * 320);

@@ -51,73 +51,85 @@
     if (timeDivision & 0x8000) throw new Error('SMPTE time division not supported');
     var ticksPerBeat = timeDivision;
 
-    var lastEventTypeByte;
+    // var lastEventTypeByte; // Removed global scope lastEventTypeByte
 
-    function readEvent(stream) {
-      var event = {};
-      event.deltaTime = stream.readVarInt();
-      var b = stream.readInt8();
-      if ((b & 0xf0) === 0xf0) {
-        if (b === 0xff) {
-          event.type = 'meta';
-          var sub = stream.readInt8(), len = stream.readVarInt();
-          switch (sub) {
-            case 0x03: event.subtype = 'trackName'; event.text = stream.read(len); break;
-            case 0x04: event.subtype = 'instrumentName'; event.text = stream.read(len); break;
-            case 0x2f: event.subtype = 'endOfTrack'; stream.read(len); break;
-            case 0x51:
-              event.subtype = 'setTempo';
-              event.microsecondsPerBeat = (stream.readInt8() << 16) + (stream.readInt8() << 8) + stream.readInt8();
-              break;
-            default: event.subtype = 'other'; stream.read(len); break;
-          }
-        } else if (b === 0xf0 || b === 0xf7) {
-          event.type = 'sysEx';
-          var sLen = stream.readVarInt(); stream.read(sLen);
-        }
-        return event;
-      }
-      // Channel event
-      var param1;
-      if ((b & 0x80) === 0) {
-        param1 = b;
-        b = lastEventTypeByte;
-      } else {
-        param1 = stream.readInt8();
-        lastEventTypeByte = b;
-      }
-      event.channel = b & 0x0f;
-      event.type = 'channel';
-      var cmd = b >> 4;
-      switch (cmd) {
-        case 0x08: event.subtype = 'noteOff'; event.noteNumber = param1; event.velocity = stream.readInt8(); break;
-        case 0x09:
-          event.noteNumber = param1; event.velocity = stream.readInt8();
-          event.subtype = event.velocity === 0 ? 'noteOff' : 'noteOn';
-          break;
-        case 0x0a: event.subtype = 'noteAftertouch'; stream.readInt8(); break;
-        case 0x0b: event.subtype = 'controller'; stream.readInt8(); break;
-        case 0x0c: 
-          event.subtype = 'programChange'; 
-          event.programNumber = param1; 
-          // Note: We might override this to 0 later in parseMIDI for the audio engine
-          break;
-        case 0x0d: event.subtype = 'channelAftertouch'; break;
-        case 0x0e: event.subtype = 'pitchBend'; stream.readInt8(); break;
-        default: stream.readInt8(); break;
-      }
-      return event;
-    }
-
+    // Track loop
     var tracks = [];
     for (var i = 0; i < trackCount; i++) {
       var cId = s.read(4), cLen = s.readInt32();
       if (cId !== 'MTrk') throw new Error('Expected MTrk, got ' + cId);
       var ts = new MidiStream(s.read(cLen));
-      var events = [];
-      lastEventTypeByte = undefined;
-      while (!ts.eof()) { events.push(readEvent(ts)); }
-      tracks.push(events);
+      var track = [];
+      var lastEventTypeByte = undefined; // Track-local running status
+
+      function readEvent(stream) {
+        var event = {};
+        event.deltaTime = stream.readVarInt();
+        var b = stream.readInt8();
+        if ((b & 0xf0) === 0xf0) {
+          // System Common and SysEx (0xF0-0xF7) cancel running status. 
+          // 0xFF (Meta) does not cancel running status per MIDI file spec.
+          if (b < 0xFF) lastEventTypeByte = undefined;
+
+          if (b === 0xff) {
+            event.type = 'meta';
+            var sub = stream.readInt8(), len = stream.readVarInt();
+            switch (sub) {
+              case 0x03: event.subtype = 'trackName'; event.text = stream.read(len); break;
+              case 0x04: event.subtype = 'instrumentName'; event.text = stream.read(len); break;
+              case 0x2f: event.subtype = 'endOfTrack'; stream.read(len); break;
+              case 0x51:
+                event.subtype = 'setTempo';
+                event.microsecondsPerBeat = (stream.readInt8() << 16) + (stream.readInt8() << 8) + stream.readInt8();
+                break;
+              default: event.subtype = 'other'; stream.read(len); break;
+            }
+          } else if (b === 0xf0 || b === 0xf7) {
+            event.type = 'sysEx';
+            var sLen = stream.readVarInt(); stream.read(sLen);
+          } else if (b === 0xf2) {
+            event.type = 'sysCommon'; stream.read(2); // Song Position Pointer
+          } else if (b === 0xf1 || b === 0xf3) {
+            event.type = 'sysCommon'; stream.read(1); // MTC / Song Select
+          } else {
+            event.type = 'sysCommon'; // 0xF6 (Tune Req) or undefined, 0 bytes
+          }
+          return event;
+        }
+        // Channel event
+        var param1;
+        if ((b & 0x80) === 0) {
+          param1 = b;
+          b = lastEventTypeByte;
+        } else {
+          param1 = stream.readInt8();
+          lastEventTypeByte = b;
+        }
+        event.channel = b & 0x0f;
+        event.type = 'channel';
+        var cmd = b >> 4;
+        switch (cmd) {
+          case 0x08: event.subtype = 'noteOff'; event.noteNumber = param1; event.velocity = stream.readInt8(); break;
+          case 0x09:
+            event.noteNumber = param1; event.velocity = stream.readInt8();
+            event.subtype = event.velocity === 0 ? 'noteOff' : 'noteOn';
+            break;
+          case 0x0a: event.subtype = 'noteAftertouch'; stream.readInt8(); break;
+          case 0x0b: event.subtype = 'controller'; stream.readInt8(); break;
+          case 0x0c: 
+            event.subtype = 'programChange'; 
+            event.programNumber = param1; 
+            // Note: We might override this to 0 later in parseMIDI for the audio engine
+            break;
+          case 0x0d: event.subtype = 'channelAftertouch'; break;
+          case 0x0e: event.subtype = 'pitchBend'; stream.readInt8(); break;
+          default: stream.readInt8(); break;
+        }
+        return event;
+      }
+
+      while (!ts.eof()) { track.push(readEvent(ts)); }
+      tracks.push(track);
     }
     return { header: { formatType: formatType, trackCount: trackCount, ticksPerBeat: ticksPerBeat }, tracks: tracks };
   }
@@ -166,46 +178,42 @@
 
     var midi = parseMidiFile(raw);
     var ticksPerBeat = midi.header.ticksPerBeat;
+    MV.ticksPerBeat = ticksPerBeat;
 
     // First pass: collect tempo events and per-track metadata + note events
     var bpm = 120;
     var microsecondsPerBeat = 500000; // default 120 BPM
+    MV.initialBPM = 120; // Default
     var midiName = '';
 
     // Build a global tempo map (tick → µs/beat) from all tracks
-    var tempoMap = []; // [{tick, uspb}]
+    var rawTempoMap = []; // [{tick, uspb}]
+    var maxTrackTicks = 0;
     for (var ti = 0; ti < midi.tracks.length; ti++) {
       var tick = 0;
       for (var ei = 0; ei < midi.tracks[ti].length; ei++) {
         var ev = midi.tracks[ti][ei];
         tick += ev.deltaTime;
         if (ev.type === 'meta' && ev.subtype === 'setTempo') {
-          tempoMap.push({ tick: tick, uspb: ev.microsecondsPerBeat });
+          console.log('[midi-parser] Found Tempo at tick ' + tick + ': ' + ev.microsecondsPerBeat + ' uspb');
+          rawTempoMap.push({ tick: tick, uspb: ev.microsecondsPerBeat });
         }
       }
+      if (tick > maxTrackTicks) maxTrackTicks = tick;
     }
-    tempoMap.sort(function (a, b) { return a.tick - b.tick; });
-    if (tempoMap.length === 0) tempoMap.push({ tick: 0, uspb: 500000 });
+    rawTempoMap.sort(function (a, b) { return a.tick - b.tick; });
+    MV.tempoMap = new MV.TempoMap(rawTempoMap, ticksPerBeat);
+    var tempoMap = MV.tempoMap;
+    MV.ticksPerBeat = ticksPerBeat;
+    console.log('[midi-parser] Header PPQ:', ticksPerBeat);
 
-    // Convert tick → seconds using the tempo map
-    function tickToSeconds(targetTick) {
-      var seconds = 0;
-      var lastTick = 0;
-      var uspb = tempoMap[0].uspb;
-      for (var i = 0; i < tempoMap.length; i++) {
-        if (tempoMap[i].tick >= targetTick) break;
-        if (tempoMap[i].tick > lastTick) {
-          seconds += (tempoMap[i].tick - lastTick) / ticksPerBeat * (uspb / 1000000);
-          lastTick = tempoMap[i].tick;
-        }
-        uspb = tempoMap[i].uspb;
-      }
-      seconds += (targetTick - lastTick) / ticksPerBeat * (uspb / 1000000);
-      return seconds;
-    }
+    // Convert tick → seconds using the TempoMap instance
+    function tickToSeconds(targetTick) { return MV.tempoMap.tickToSeconds(targetTick); }
 
     // Use the first tempo for the reported BPM
-    bpm = Math.round(60000000 / tempoMap[0].uspb);
+    bpm = Math.round(60000000 / tempoMap.map[0].uspb);
+    MV.initialBPM = bpm;
+    console.log('[midi-parser] Initial BPM set to:', MV.initialBPM);
 
     // ── Pre-pass: build a channel→program map across ALL tracks ──
     // Also collect EVERY unique program number seen anywhere in the MIDI.
@@ -241,7 +249,8 @@
 
     // Second pass: extract notes per track
     var tracks = [];
-    var maxTime = 0;
+    var maxTime = tickToSeconds(maxTrackTicks);
+    console.log('[midi-parser] Max ticks:', maxTrackTicks, 'Duration:', maxTime.toFixed(3) + 's');
 
     for (var t = 0; t < midi.tracks.length; t++) {
       var events = midi.tracks[t];
@@ -278,13 +287,16 @@
               var endSec = tickToSeconds(currentTick);
               var dur = endSec - startSec;
               if (dur > 0) {
-                trackNotes.push({
+                var rawNote = {
                   pitch: evt.noteNumber,
                   time: startSec,
                   duration: dur,
-                  velocity: on.velocity / 127,
-                  name: midiToName(evt.noteNumber)
-                });
+                  velocity: on.velocity / 127
+                };
+                var noteObj = new MV.NoteObject(rawNote, t);
+                noteObj.name = midiToName(evt.noteNumber);
+                trackNotes.push(noteObj);
+                
                 var noteEnd = startSec + dur;
                 if (noteEnd > maxTime) maxTime = noteEnd;
               }

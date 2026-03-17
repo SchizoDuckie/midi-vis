@@ -20,7 +20,7 @@
       color: #eee
     }
 
-    canvas {
+    #mainCanvas {
       display: block;
       position: fixed;
       top: 0;
@@ -235,13 +235,17 @@
     <button class="btn" id="stopBtn" disabled onclick="stopPlayback()">&#9632; Stop</button>
     <label style="display:inline-flex;align-items:center;gap:6px;margin-left:12px;font-size:12px;opacity:0.8">
       Sync
-      <input type="range" id="lookaheadSlider" min="-3" max="3" step="0.05" value="0" 
-        style="width:100px;accent-color:#00aaff" 
+      <input type="range" id="lookaheadSlider" min="-10" max="10" step="0.1" value="0" 
+        style="width:140px;accent-color:#00aaff" 
         oninput="window.MV_LOOKAHEAD=parseFloat(this.value);document.getElementById('lookaheadVal').textContent=this.value+'s'">
       <span id="lookaheadVal">0s</span>
     </label>
     <span id="info">Load a .mid file</span>
     <span id="timeDisplay" style="margin-left:20px;font-family:monospace;font-size:14px;color:#00aaff">0.0s</span>
+    <label style="display:inline-flex;align-items:center;gap:6px;margin-left:12px;font-size:12px;opacity:0.8;pointer-events:auto">
+      <input type="checkbox" onchange="if(this.checked) MV.AudioVisualizer.show(); else MV.AudioVisualizer.hide();" checked>
+      Audio Truth
+    </label>
   </div>
 
   <div class="debug-info" id="debugInfo">
@@ -278,11 +282,15 @@
   <script src="js/test-midi.js"></script>
   <script src="js/note-object.js"></script>
   <script src="js/score-renderer.js"></script>
+  <script src="js/tempo-map.js"></script>
+  <script src="js/sync-engine.js"></script>
   <script src="js/note-pool.js"></script>
+  <script src="js/precomputed-track.js"></script>
   <script src="js/ball-system.js"></script>
   <script src="js/camera-controller.js"></script>
   <script src="js/scene.js"></script>
   <script src="js/audio.js"></script>
+  <script src="js/visualizer.js"></script>
   <script src="js/app.js"></script>
 </body>
 

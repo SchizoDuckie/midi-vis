@@ -17,6 +17,25 @@
   let pluginReady = false;
   let playerInstance = null;
 
+  // ── Note-Range Safeguard ──
+  // ── Note-Range Safeguard ──
+  function wrapNoteOn(original) {
+    if (!original) return null;
+    return function(channel, note, velocity, delay) {
+        if (MV.syncEngine) MV.syncEngine.reportNote(note, channel, velocity);
+        let safeNote = note;
+        if (channel === 9 && safeNote < 35) safeNote = 36; 
+        if (safeNote < 21) safeNote = 21;
+        if (safeNote > 108) safeNote = 108;
+        return original.call(this, channel, safeNote, velocity, delay);
+    };
+  }
+  
+  MIDI.noteOn = wrapNoteOn(MIDI.noteOn);
+  if (MIDI.WebAudio) {
+      MIDI.WebAudio.noteOn = wrapNoteOn(MIDI.WebAudio.noteOn);
+  }
+   
   const VERIFIED_ON_DISK = new Set([
     "accordion", "acoustic_bass", "acoustic_grand_piano", "acoustic_guitar_nylon",
     "acoustic_guitar_steel", "alto_sax", "applause", "bagpipe", "banjo",
@@ -150,6 +169,10 @@
     pluginReady = true;
 
     if (MV._mockPlayer) { MV._mockPlayer.stop(); MV._mockPlayer = null; }
+    if (playerInstance) {
+        playerInstance.stop();
+        try { MIDI.stopAllNotes(); } catch(e) {}
+    }
     playerInstance = new MIDI.Player();
     rebindRealAudioFunctions();
     console.log('[audio] v14 phase 1 ready.');
@@ -157,6 +180,9 @@
 
   MV.loadAudioFileAndInstruments = async function (base64Data) {
     if (!playerInstance) return;
+
+    playerInstance.BPM = null;
+    console.log('[audio] Player BPM nullified for loadFile.');
 
     // Phase 1: load file so Player parses it
     await new Promise(function (resolve) {
@@ -196,6 +222,7 @@
 
       // Reload file so Player picks up new instruments
       await new Promise(function (resolve) {
+        playerInstance.BPM = null; 
         playerInstance.loadFile(base64Data, function () { resolve(); }, null, function () { resolve(); });
       });
       console.log('[audio] File reloaded with all instruments.');
@@ -214,6 +241,7 @@
 
     // Reload one more time so Player sees the newly available buffers
     await new Promise(function (resolve) {
+      playerInstance.BPM = null;
       playerInstance.loadFile(base64Data, function () { resolve(); }, null, function () { resolve(); });
     });
 
@@ -243,14 +271,8 @@
     MV._playerEndTime = playerEndSec;
     console.log('[audio] Player endTime: ' + playerEndSec.toFixed(3) + 's');
 
-    // Intercept Player.currentTime for live reading
-    // On first tick after resume: signal the visual to snap to position
-    var _realCurrentTime = playerInstance.currentTime || 0;
-    Object.defineProperty(playerInstance, 'currentTime', {
-      get: function() { return _realCurrentTime; },
-      set: function(v) { _realCurrentTime = v; },
-      configurable: true
-    });
+    // MIDI.js player internal currentTime tracking is stable enough.
+    // We rely on the setAnimation(...) push for SyncEngine updates.
 
     // Override channel 9 (GM drums) to use melodic_tom (prog 117)
     // Setting channels[9].program isn't enough — loadFile resets it.
@@ -463,34 +485,50 @@
     MV.loadAudioFile = MV.loadAudioFileAndInstruments;
     MV.startAudio = function (startTime) {
       if (playerInstance) {
-        // Ensure ch9 drums use melodic_tom before playback starts
-        if (MIDI.channels && MIDI.channels[9]) MIDI.channels[9].program = 117;
-        playerInstance.currentTime = startTime * 1000;
+        // ── State-Scanning Jump ──
+        // Scan for all programChanges BEFORE startTime and apply them manually.
+        if (playerInstance.data) {
+           var chState = {}; 
+           var accumTicks = 0;
+           for (var i = 0; i < playerInstance.data.length; i++) {
+             var packet = playerInstance.data[i];
+             if (!packet) continue;
+             
+             accumTicks += (packet[1] || 0);
+             // Use high-precision tempo mapping for program scanner
+             var sec = MV.tempoMap ? MV.tempoMap.tickToSeconds(accumTicks) : (accumTicks / (MV.ticksPerBeat||240)) * (60 / (MV.initialBPM || 120));
+             if (sec > startTime + 0.05) break; 
+             
+             var ev = packet[0];
+             if (ev && ev.event) ev = ev.event; 
+             if (ev && ev.type === 'channel' && ev.subtype === 'programChange') {
+               if (ev.channel !== 9) {
+                 chState[ev.channel] = ev.programNumber;
+               }
+             }
+           }
+           for (var ch in chState) {
+             MIDI.programChange(parseInt(ch), chState[ch]);
+           }
+        }
+        MIDI.programChange(9, 117);
 
-        // Player PUSHES its time to us on every internal tick via setAnimation.
-        // This version of MIDI.js expects a function directly.
-        playerInstance.setAnimation(function(data) {
-          if (MV._syncFromPlayer) {
-            MV._playerNow = data.now;
-            if (!MV._playerCaughtUp && data.now > 0) {
-              MV._playerCaughtUp = true;
-              var wallElapsed = (performance.now() - (MV._playerStartWall || performance.now())) / 1000;
-              var wallPos = (MV._playerStartParserTime || 0) + wallElapsed;
-              var playerPos = data.now * (MV._syncRatio || 1.0);
-              MV._catchUpOffset = wallPos - playerPos;
-              console.log('[sync] Player caught up: data.now=' + data.now.toFixed(3) + ' offset=' + MV._catchUpOffset.toFixed(3));
-            }
-          }
-        });
+        // ── Clean Jump ──
+        playerInstance.stop(); // stop() clears MIDI.js buffer flushes better than pause()
+        try { MIDI.stopAllNotes(); } catch(e){}
+
+        // Jump 100ms early for buffer priming
+        playerInstance.currentTime = Math.max(0, startTime - 0.1) * 1000;
+        
+        if (!playerInstance._animationSet) {
+          playerInstance.setAnimation(function(data) {
+            MV.syncEngine.updateFromPlayer(data.now * 1000);
+          });
+          playerInstance._animationSet = true;
+        }
         MV._syncFromPlayer = true;
-        MV._playerNow = 0;
-        MV._playerNowStamp = performance.now();
-        MV._playerStartWall = performance.now();
-        MV._playerStartParserTime = startTime;
-        MV._playerCaughtUp = false;
-        MV._catchUpOffset = 0;
-
         playerInstance.resume();
+        console.log('[audio] Jump to ' + startTime.toFixed(3) + 's');
       }
     };
     MV.pauseAudio = function () {

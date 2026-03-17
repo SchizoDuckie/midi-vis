@@ -66,6 +66,7 @@
       renderer.shadowMap.enabled = false;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.0;
+      renderer.domElement.id = 'mainCanvas';
       document.body.appendChild(renderer.domElement);
     }
     renderer.setSize(innerWidth, innerHeight);
@@ -107,7 +108,7 @@
     //  NOTE POOL — precomputed InstancedMesh
     // ════════════════════════════════════════
     var POOL_SIZE = MV.NotePool.POOL_SIZE;
-    var jewelGeom = new THREE.SphereGeometry(0.025, 6, 4);
+    var jewelGeom = new THREE.SphereGeometry(0.045, 8, 6);
     var jewelMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     jewelMat.onBeforeCompile = function (shader) {
       shader.uniforms.uTime = { value: 0 };
@@ -117,8 +118,9 @@
         '#include <begin_vertex>',
         '#include <begin_vertex>\n' +
         'vDt = uTime - startTime;\n' +
-        'if (vDt < -0.05) { transformed *= 0.0; }\n' +
-        'else if (vDt >= 0.0) { transformed *= 1.0 + 0.8 * exp(-vDt * 5.0); }\n'
+        'if (vDt < 0.0) { transformed *= 0.0; } else {\n' +
+        '  transformed *= 1.0 + 0.8 * exp(-vDt * 5.0);\n' +
+        '}\n'
       );
       shader.fragmentShader = shader.fragmentShader.replace(
         '#include <common>',
@@ -126,19 +128,15 @@
       );
       shader.fragmentShader = shader.fragmentShader.replace(
         'gl_FragColor = vec4( outgoingLight, diffuseColor.a );',
-        'if (vDt < -0.05) discard;\n' +
-        'float flare = 3.0 * exp(-max(0.0, vDt) * 6.0);\n' +
-        'float sustain = 0.6 * exp(-max(0.0, vDt) * 0.12);\n' +
-        'float glow = sustain + flare;\n' +
-        'vec3 col = vec3(1.0);\n' +
-        '#ifdef USE_INSTANCING_COLOR\n  col = vInstanceColor.rgb;\n#endif\n' +
-        'gl_FragColor = vec4(col * glow, 1.0);\n'
+        'float hit = clamp(exp(-max(0.0, vDt) * 6.0), 0.0, 1.0);\n' +
+        'float glow = (0.8 * exp(-max(0.0, vDt) * 0.08) + 8.0 * hit);\n' +
+        'gl_FragColor = vec4(outgoingLight * (1.0 + glow), 1.0);\n'
       );
     };
 
     var noteMesh = new THREE.InstancedMesh(jewelGeom, jewelMat, POOL_SIZE);
     noteMesh.count = 0;
-    // Explicitly allocate instanceColor buffer to avoid lazy allocation at size 0
+    noteMesh.frustumCulled = false;
     noteMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(POOL_SIZE * 3), 3);
     noteMesh.geometry.setAttribute('startTime',
       new THREE.InstancedBufferAttribute(new Float32Array(POOL_SIZE), 1));
@@ -146,36 +144,31 @@
 
     notePool = new MV.NotePool(tracks, COLORS);
     notePool.setMesh(noteMesh);
+    MV.notePool = notePool; // EXPOSE
 
     // ════════════════════════════════════════
     //  BALL SYSTEM — precomputed arcs
     // ════════════════════════════════════════
-    var BALLS_PER_TRACK = MV.BallSystem.BALLS_PER_TRACK;
-    var totalBallSlots = tracks.length * BALLS_PER_TRACK;
-    var ballGeom = new THREE.SphereGeometry(0.03, 8, 6);
-    var ballMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    ballMat.onBeforeCompile = function (shader) {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        'gl_FragColor = vec4( outgoingLight, diffuseColor.a );',
-        'vec3 bCol = outgoingLight;\n' +
-        '#ifdef USE_INSTANCING_COLOR\n  bCol *= vInstanceColor.rgb;\n#endif\n' +
-        'gl_FragColor = vec4(bCol * 2.0, 1.0);\n'
-      );
-    };
+    var bpt = MV.BallSystem.BALLS_PER_TRACK || 6;
+    var totalBallSlots = tracks.length * bpt;
+    var ballGeom = new THREE.SphereGeometry(0.08, 12, 8);
+    var ballMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
 
     var ballMesh = new THREE.InstancedMesh(ballGeom, ballMat, totalBallSlots);
-    // Explicitly allocate instanceColor buffer
+    ballMesh.frustumCulled = false;
     ballMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(totalBallSlots * 3), 3);
     scene.add(ballMesh);
 
     ballSystem = new MV.BallSystem(tracks, cx, cz, COLORS);
     ballSystem.setMesh(ballMesh);
+    MV.ballSystem = ballSystem; // EXPOSE
 
     // ════════════════════════════════════════
     //  CAMERA CONTROLLER — precomputed focus
     // ════════════════════════════════════════
     cameraCtrl = new MV.CameraController(ballSystem.getTracks(), cx, cz, scoreW, scoreH);
     cameraCtrl.setCamera(camera, controls);
+    MV.cameraCtrl = cameraCtrl; // EXPOSE
 
     MV.resetCamera();
     ready = true;
@@ -194,9 +187,17 @@
     renderer.render(scene, camera);
   };
 
-  MV.resetCamera = function () {
+  MV.resetCamera = function (time) {
     if (!camera) return;
-    if (cameraCtrl) cameraCtrl.reset(cx, ballSystem ? ballSystem.getTracks() : []);
+    if (cameraCtrl) {
+      cameraCtrl.reset(cx, ballSystem ? ballSystem.getTracks() : []);
+      // If a time is provided, run one update to position camera correctly
+      if (typeof time === 'number') {
+        cameraCtrl.update(time, MV._totalDuration || 1, true);
+        if (controls) controls.update();
+        return;
+      }
+    }
     var px = MV.scorePlayableX || 100;
     var targetWorldX = cx(px);
     camera.position.set(targetWorldX - 6, 4, 10);
